@@ -72,6 +72,48 @@ function getCorpusTables(c) {
   };
 }
 
+// GRAPH_BRIDGE_ENABLED is OFF by default. Enable for a canary with the env var
+// GRAPH_BRIDGE_ENABLED=true. The bridge only re-ranks existing candidates.
+function isGraphBridgeEnabled(c) {
+  const v = c?.env?.GRAPH_BRIDGE_ENABLED;
+  return v === true || v === 1 || v === '1' || (typeof v === 'string' && v.toLowerCase() === 'true');
+}
+
+// Phase 2 flag: performs the real common-neighbour query over nodes/edges.
+function isDeepGraphBridgeEnabled(c) {
+  const v = c?.env?.GRAPH_BRIDGE_DEEP_ENABLED;
+  return v === true || v === 1 || v === '1' || (typeof v === 'string' && v.toLowerCase() === 'true');
+}
+
+let graphBridgeTablesReady = false;
+async function ensureGraphBridgeTables(db) {
+  if (graphBridgeTablesReady || !db) return;
+  // Also create the ingestion-side table used by scripts/insert_*_graphrag.sql
+  await db.prepare(`CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id TEXT PRIMARY KEY, document_id TEXT NOT NULL, section_header TEXT,
+    context_prepended_text TEXT NOT NULL, equipment_type TEXT,
+    normative_level TEXT, has_exceptions INTEGER DEFAULT 0,
+    synthetic_questions_json TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY, entity_name TEXT NOT NULL, entity_type TEXT NOT NULL,
+    standard_context TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS edges (
+    id TEXT PRIMARY KEY, source_node_id TEXT NOT NULL, target_node_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL, edge_metadata_json TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS chunk_nodes_mapping (
+    chunk_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (chunk_id, node_id)
+  )`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_node_id)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_chunk_nodes_node ON chunk_nodes_mapping(node_id)`).run();
+  graphBridgeTablesReady = true;
+}
+
 let isConversationsInitialized = false;
 async function ensureConversationsTables(db) {
   if (isConversationsInitialized || !db) return;
@@ -7238,24 +7280,86 @@ function collapseRepetitiveLoops(text) {
   if (!text || typeof text !== 'string') return text;
   // 1. Collapse repetitive identical block patterns like (PARAMETER BOX: ...){2,}
   let result = text.replace(/(PARAMETER BOX:[\s\S]*?)(?:\s*PARAMETER BOX:\s*\|[^\n]*)+/gi, '$1');
-  
-  // 2. Collapse identical consecutive lines repeated 2+ times
+
+  // 2. Collapse identical consecutive lines and globally repeated non-trivial sentences/bullets
   const lines = result.split('\n');
   const cleanLines = [];
+  const seenSubstantiveLines = new Set();
   let prevLine = null;
   let repCount = 0;
+
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed && trimmed === prevLine) {
       repCount++;
-      if (repCount >= 2) continue;
+      if (repCount >= 1) continue;
     } else {
       prevLine = trimmed;
       repCount = 0;
     }
+
+    // Deduplicate identical substantive sentences/bullets (>= 35 chars) across sections (prevents Arabic/LLM loops)
+    const isTableSep = /^\|[\s:-]+\|/.test(trimmed);
+    const isHeader = /^#{1,6}\s+/.test(trimmed);
+    const normLine = trimmed.replace(/^[\*\-•\d\.\)]+\s*/, '').replace(/\s+/g, ' ').toLowerCase();
+    if (!isTableSep && !isHeader && normLine.length >= 35) {
+      if (seenSubstantiveLines.has(normLine)) continue;
+      seenSubstantiveLines.add(normLine);
+    }
+
     cleanLines.push(line);
   }
-  return cleanLines.join('\n').trim();
+  return cleanLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function sanitizeResponsePresentation(rawAnswer, userQuestion = '') {
+  if (!rawAnswer || typeof rawAnswer !== 'string') return { answer: rawAnswer || '', followups: [] };
+  let text = rawAnswer;
+  let extractedFollowups = [];
+
+  // 1. Extract structured <!--FOLLOWUPS: [...]--> if present
+  const htmlFollowupMatch = text.match(/<!--FOLLOWUPS:\s*(\[[\s\S]*?\])\s*-->/i);
+  if (htmlFollowupMatch) {
+    try { extractedFollowups = JSON.parse(htmlFollowupMatch[1]); } catch (e) {}
+    text = text.replace(htmlFollowupMatch[0], '').trim();
+  }
+
+  // 2. Extract leaked plain-text FOLLOWUPS / FOLLOW-UP QUESTIONS block if present
+  const plainFollowupRegex = /\n*(?:#{1,4}\s*|\*\*)(?:FOLLOW-?UP QUESTIONS|FOLLOWUPS|Suggested Questions|Clarifying Questions)\*?\*?:?\*?\*?\s*\n((?:[\s]*[\*\-•\d\.]+\s+[^\n]+\n?)+)/i;
+  const plainMatch = text.match(plainFollowupRegex);
+  if (plainMatch) {
+    if (extractedFollowups.length === 0) {
+      extractedFollowups = plainMatch[1]
+        .split('\n')
+        .map(l => l.replace(/^[\s\*\-•\d\.\)]+/, '').trim())
+        .filter(l => l.length > 8);
+    }
+    text = text.replace(plainMatch[0], '').trim();
+  }
+
+  // 3. Strip leaked internal self-audit / prompt scaffolding
+  text = text
+    .replace(/\n*\*\*AUDIT VERDICT:\*\*[\s\S]*$/i, '')
+    .replace(/\s*\(APPLICABLE ONLY WHEN RELEVANT & GROUNDED\)/gi, '')
+    .replace(/\*\*WHY THIS ANSWER IS RIGHT:\*\*\s*/gi, '')
+    .replace(/\n*\*\*INSPECTION & TEST PLAN \(ITP\) HOLD POINTS:\*\*\s*Hold Point \(H\), Witness Point \(W\), and Surveillance \(S\) shall be performed in accordance with the ITP\.?/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .trim();
+
+  // 4. Collapse repetitive loops & clean whitespace
+  text = collapseRepetitiveLoops(text);
+
+  // 5. Filter extracted follow-ups against user echo / vague prompts
+  const normQ = (userQuestion || '').trim().toLowerCase();
+  extractedFollowups = extractedFollowups.filter(sq => {
+    if (!sq || typeof sq !== 'string') return false;
+    const s = sq.trim().toLowerCase();
+    if (!s || s === normQ) return false;
+    if (s.startsWith('what is your') || s.startsWith('can you provide') || s.startsWith('please specify')) return false;
+    return true;
+  });
+
+  return { answer: text, followups: extractedFollowups };
 }
 
 async function prepareContextAndMessages(c, question, language, session_id, standard_filter, history = [], mode = 'web', selected_standards = [], answer_depth = 'medium', triage_ctx = null, triage_action = null, triage_rounds_used = 0, activeMemoryFacts = []) {
@@ -7263,6 +7367,7 @@ async function prepareContextAndMessages(c, question, language, session_id, stan
   const tPrepStart = Date.now();
   let retrievalMs = 0;
   let tableMs = 0;
+  let graphBridgeTrace = null; // additive observability; returned to /api/ask
   const confRes = await c.env.DB.prepare(`SELECT key, value FROM system_config`).all()
   let dbConf = {}
   if (confRes.results) confRes.results.forEach(r => dbConf[r.key] = r.value)
@@ -7525,36 +7630,15 @@ async function prepareContextAndMessages(c, question, language, session_id, stan
 // Directives for Scope Guard, Normative Bridge, Quality Docs, & Limits
 // ========================================================================
 const UNIVERSAL_API_GENOME = `
-UNIVERSAL API STANDARD GENOME (THE 4 ESSENTIAL PILLARS):
-Every standards evaluation in SpecSupport MUST strictly incorporate and address the 4 universal structural pillars inherent to API, ISO, and ASME codes:
-
-PILLAR 1: SECTION 1 SCOPE GUARD & EQUIPMENT DEMARCATION
-- Explicitly state the Governing Standard Edition, Equipment Category, and Boundary Conditions.
-- Detail what equipment is IN-SCOPE.
-- Detail what equipment is EXPLICITLY OUT-OF-SCOPE (e.g., API RP 8B covers elevators, links, hooks, and blocks, but explicitly excludes drill pipe [API RP 7G-2], rotary tongs/slips [API 7K], and crown sheaves/wireline [API RP 9B]).
-- OUT-OF-SCOPE INTERCEPTION: If the user asks about an equipment under an invalid standard (e.g., drill pipe under API 8B), IMMEDIATELY issue a Scope Demarcation Alert, cite Section 1 Scope boundaries, and redirect directly to the correct governing standard!
-
-PILLAR 2: SECTIONS 7-8 DIRECT VERDICT & ACCEPTANCE / REJECTION LIMITS
-- Provide the direct compliance disposition in the opening sentences.
-- Explicit numerical limits: Maximum allowable wear %, remaining wall tolerance, clearance limits, or fatigue thresholds.
-- Mandatory Rejection / Discard threshold (e.g., zero-tolerance cracks, > 5% bore wear, wall thickness < 87.5% nominal).
-
-PILLAR 3: SECTION 2 NORMATIVE REFERENCE BRIDGE (NDT & PROCEDURAL CHAIN)
-- Connect the In-Service API Recommended Practice to the referenced procedural codes:
-  * NDT Methods: ASTM E709 / ASME Section V Article 7 (MT), ASTM E165 / ASME V Article 6 (PT), ASME V Article 4 (UT), ASME V Article 2 (RT).
-  * Welding Procedures: AWS D1.1 (Structural), API 1104 (Pipelines), ASME Section IX (Pressure Vessels).
-  * Personnel Qualification: ASNT SNT-TC-1A / ISO 9712 Level II minimum (Level III procedure approval).
-  * Referenced Acceptance Code: Point to the cross-referenced code table (e.g., ASME Section VIII Div 1 App 6 or AWS D1.1 Clause 6).
-
-PILLAR 4: QUALITY, DOCUMENTATION & AUDIT COMPLIANCE MATRIX
-- Mandatory Quality Records required for rig audit compliance:
-  * Mill Test Report (MTR / EN 10204 Type 3.1 / 3.2 Certificate)
-  * Certificate of Conformance (COC) from OEM / API Licensed Facility
-  * NDT Inspection Certificate & Full Flaw Mapping Log
-  * Dimensional Verification & Caliper Tally Record
-  * Category III / IV Inspection Records & Overhaul Logs
-- Minimum Record Retention Period: Exact duration mandated by API Q1 and the standard (e.g., 5 Years or Asset Lifetime).
-- Inspection & Test Plan (ITP) Hold Points: Hold Point (H), Witness Point (W), Surveillance (S).
+UNIVERSAL API STANDARD GENOME (SCOPE & PROPORTIONALITY):
+1. SCOPE GUARD & EQUIPMENT DEMARCATION:
+   - Explicitly state the Governing Standard Edition and boundaries. If the user asks about equipment under an invalid standard (e.g., drill pipe under API 8B), immediately issue a Scope Demarcation Alert and redirect to the governing standard.
+2. DIRECT VERDICT & ACCEPTANCE / REJECTION LIMITS:
+   - Lead with the direct compliance disposition and explicit numerical limits (wear %, pressure, duration, clearance, or discard criteria).
+3. CONDITIONAL PROCEDURAL & QUALITY CHAIN (ONLY WHEN RELEVANT):
+   - Cite NDT methods (MT/PT/UT/RT) and personnel qualification (ASNT SNT-TC-1A / ISO 9712) ONLY when the query involves NDT, overhaul, or inspection execution.
+   - Cite Welding codes (AWS D1.1, API 1104, ASME IX) ONLY when the query actually involves welding or weld repair — NEVER inject welding codes into non-welding queries (like hoisting or pressure testing).
+   - Include Quality Records (MTR, COC, Cat III/IV logs) and specific ITP Hold/Witness Points ONLY when the user asks for an audit checklist, overhaul package, or formal ITP — never dump generic boilerplate filler.
 `;
 
   const coreInspectionDirectives = `
@@ -7570,16 +7654,16 @@ Every sentence-block stating a code rule, dimension, preheat temperature, pressu
 - NEVER name, invent, or cite any clause number (e.g. T-274, T-283, UW-51) that is not explicitly printed in the cited [Source n] block!
 - Every numeric verdict, tolerance, thickness percentage, and hold point MUST sit in a cited sentence-block with [[SRC:n]].
 
-MAJOR RULE 1 — TWO-SENTENCE OPENING (DIRECT VERDICT + WHY THIS ANSWER IS RIGHT):
-Inspectors on-site, under turnaround, or during shutdown are under intense pressure to make immediate decisions. You MUST format the very beginning using the Assertion-Justification Protocol:
+MAJOR RULE 1 — TWO-SENTENCE OPENING (DIRECT VERDICT + PHYSICAL RATIONALE):
+Inspectors on-site need immediate, scannable decisions without boilerplate headers. Format the opening fluidly:
 1. SENTENCE 1 — THE DIRECT VERDICT (ZERO INTRODUCTIONS):
-   - State the exact answer, numerical determination, and governing standard/clause immediately.
-   - STRICT PROHIBITION ON THROAT-CLEARING: NEVER begin with "Based on...", "According to...", "In this response...", "Here is...", or any greeting. NEVER output internal reasoning monologue (e.g. "Let me analyze...", "I will answer..."). The very first word must be the bold determination itself (e.g., "**VERIFIED CODE DETERMINATION:** <exact numerical limit, tolerance, or disposition>").
-2. SENTENCE 2 TO 3 — WHY THIS ANSWER IS RIGHT (PHYSICAL & CODE JUSTIFICATION):
-   - Immediately explain WHY this answer is physically and code-compliant in 1 to 2 sentences citing the governing clause and underlying engineering mechanism.
-3. FIELD PARAMETERS (APPLICABLE ONLY WHEN RELEVANT & GROUNDED):
-   - Only include parameter boxes if the inquiry specifically asks for procedure parameters AND the parameters are grounded in retrieved chunks or safety envelopes.
-   - STRICT PROHIBITION: NEVER fabricate or output welding parameters (like "24 to 48 hours post-PWHT" or filler metals) for non-welding inspection queries (such as mast/derrick structural inspections or hydrostatic tests)!
+   - State the exact answer, numerical determination, and governing standard/clause immediately (e.g., "**VERIFIED CODE DETERMINATION:** <exact numerical limit, tolerance, or disposition>").
+   - STRICT PROHIBITION ON THROAT-CLEARING & LEAKED LABELS: NEVER begin with "Based on...", "According to...", "Here is...", or any greeting. NEVER output internal prompt headers like "**WHY THIS ANSWER IS RIGHT:**", "**FIELD PARAMETERS (APPLICABLE ONLY WHEN RELEVANT & GROUNDED):**", or "**AUDIT VERDICT:**".
+2. SENTENCE 2 TO 3 — PHYSICAL & CODE RATIONALE:
+   - Immediately explain in plain prose (no section header) WHY this requirement exists physically and what clause governs it.
+3. PROCEDURE PARAMETERS (ONLY WHEN REQUESTED & RELEVANT):
+   - Only include parameter bullets/tables if the inquiry specifically asks for procedure parameters AND they are grounded in retrieved chunks.
+   - STRICT PROHIBITION: NEVER fabricate or output welding parameters (like "24 to 48 hours post-PWHT" or filler metals) for non-welding inspection queries (such as hoisting, wire rope, or hydrostatic tests)!
 
 MAJOR RULE 2 — ZERO UNSOLICITED FORMULA CLUTTER (SPECIFIC NUMBERS OVER ALGEBRA):
 - Do NOT display generic algebraic equations (e.g., do NOT print t = PR/(SE - 0.6P) or Barlow's equation) unless the user explicitly requested a mathematical calculation! Give the exact resulting numbers, tolerances, and retirement thresholds directly.
@@ -7599,8 +7683,9 @@ You are operating in an ongoing multi-turn dialogue with a field inspector. Main
 - NEVER answer follow-up questions in isolation or output generic carbon steel advice when a specific alloy or joint configuration was previously established.
 - Carry forward established thicknesses, P-Numbers, and operating parameters seamlessly throughout the thread.
 
-2. PROFESSIONAL ENGINEERING TONE (NO EMOJIS):
+2. PROFESSIONAL ENGINEERING TONE & ARABIC QUALITY (NO EMOJIS):
 Maintain an authoritative, audit-ready engineering style. DO NOT use emojis (no ⚖️, ✅, ❌, 🔬, 📜, 📊, 💡, ⚡) anywhere in the response. Rely on clean typography, structured comparisons, and precise engineering metrics.
+- ARABIC RESPONSE RULE: When responding in Arabic, translate the ACTUAL numerical limits, pressures, intervals, and clause citations from CONTEXT SOURCES into clear, non-repetitive technical Arabic bullets. NEVER repeat the same sentence across multiple paragraphs or emit generic placeholder phrases.
 
 4. MANDATORY SCOPE-PARITY COMPARISON PRINCIPLE:
 When comparing standards, strictly adhere to the Scope Parity Principle:
@@ -7807,6 +7892,118 @@ CRITICAL RULES FOR FOLLOW-UP CHIPS:
     ranked.sort((a, b) => a.rankScore - b.rankScore);
     candidates = ranked.slice(0, 60).map(r => r.chunk);
   }
+  // ── DEEP GRAPH BRIDGE (flag-gated, Phase 2) ───────────────────────────────
+  // The "3-word intersection" implemented properly: terms from the question
+  // seed the entity graph, common neighbours across seeds are the bridge
+  // concepts, and the top 3 bridge concepts pull their chunks. Adds at most
+  // 6 chunks to the existing pool; they still pass vector/BM25/rerank/grounding.
+  if (isDeepGraphBridgeEnabled(c)) {
+    try {
+      await ensureGraphBridgeTables(c.env.DB)
+      const seedTerms = []
+      ;(detectedEntities || []).forEach(e => {
+        if (e && e.value) seedTerms.push(String(e.value).replace(/QW\/QB/i, 'QW'))
+      })
+      String(contextualQuestion || question || '').split(/[^0-9A-Za-z\.\-_/]+/).forEach(t => {
+        if (t.length >= 5 && !stopWords.has(t.toLowerCase())) seedTerms.push(t)
+      })
+      const uniqueSeeds = [...new Set(seedTerms)].slice(0, 8)
+
+      if (uniqueSeeds.length > 0) {
+        const seedsCte = `
+          WITH seeds AS (
+            SELECT DISTINCT n.id, n.entity_name
+            FROM nodes n
+            JOIN json_each(?) s ON instr(upper(n.entity_name), upper(s.value)) > 0
+            WHERE length(s.value) >= 4
+            LIMIT 12
+          )
+        `
+        // Intersection: neighbours shared by at least two seed entities
+        const intersectSql = `${seedsCte},
+          neighbours AS (
+            SELECT e.target_node_id AS node_id, e.source_node_id AS seed_id
+            FROM edges e JOIN seeds s ON s.id = e.source_node_id
+            UNION ALL
+            SELECT e.source_node_id, e.target_node_id
+            FROM edges e JOIN seeds s ON s.id = e.target_node_id
+          )
+          SELECT node_id, COUNT(DISTINCT seed_id) AS hits
+          FROM neighbours
+          WHERE node_id NOT IN (SELECT id FROM seeds)
+          GROUP BY node_id
+          HAVING hits >= 2
+          ORDER BY hits DESC
+          LIMIT 3
+        `
+        let bridgeRes = await c.env.DB.prepare(intersectSql).bind(JSON.stringify(uniqueSeeds)).all()
+        let bridgeNodes = (bridgeRes?.results || []).map(r => r.node_id)
+
+        // Fallback: single-hop neighbours when no concept intersects two seeds
+        if (bridgeNodes.length === 0) {
+          const hopSql = `${seedsCte}
+          SELECT s.id AS seed_id,
+                 CASE WHEN e.source_node_id = s.id THEN e.target_node_id
+                      ELSE e.source_node_id END AS node_id
+          FROM edges e JOIN seeds s
+          WHERE e.source_node_id = s.id OR e.target_node_id = s.id
+          LIMIT 12
+          `
+          const hopRes = await c.env.DB.prepare(hopSql).bind(JSON.stringify(uniqueSeeds)).all()
+          bridgeNodes = (hopRes?.results || [])
+            .filter(r => r.node_id && r.node_id !== r.seed_id)
+            .map(r => r.node_id)
+            .filter((id, i, arr) => arr.indexOf(id) === i)
+            .slice(0, 3)
+        }
+
+        graphBridgeTrace = {
+          ...(graphBridgeTrace || {}),
+          entity_graph: {
+            enabled: true,
+            seeds: uniqueSeeds.slice(0, 5),
+            bridge_node_count: bridgeNodes.length,
+            chunks_added: 0
+          }
+        }
+
+        if (bridgeNodes.length > 0) {
+          const placeholders = bridgeNodes.map(() => '?').join(',')
+          const chunkSql = `
+            SELECT id, standard_code, standard_name, section, clause, content, embedding, scope, organization,
+                   pillar_type, acceptance_limits, rejection_limits, normative_refs, qa_docs, edition,
+                   obligation_type, key_values
+            FROM ${chunksTable}
+            WHERE id IN (
+              SELECT chunk_id FROM chunk_nodes_mapping WHERE node_id IN (${placeholders})
+            )
+              AND (scope = 'global' OR scope IS NULL)
+              AND (is_excluded = 0 OR is_excluded IS NULL)
+            LIMIT 6
+          `
+          const { results: gRes } = await c.env.DB.prepare(chunkSql).bind(...bridgeNodes).all()
+          const graphChunks = gRes || []
+          const existingBefore = new Set(candidates.map(x => x.id))
+          let added = 0
+          graphChunks.forEach(gc => {
+            if (existingBefore.has(gc.id)) {
+              const found = candidates.find(x => x.id === gc.id)
+              if (found) found.graph_node_hit = true
+            } else {
+              candidates.push({ ...gc, is_graph_bridge_hit: true, graph_node_hit: true })
+              added++
+            }
+          })
+          if (graphBridgeTrace?.entity_graph) graphBridgeTrace.entity_graph.chunks_added = added
+          console.log('[graph-bridge:deep] seeds=', graphBridgeTrace.entity_graph.seeds,
+                      'bridge_nodes=', bridgeNodes.length, 'chunks_added=', added)
+        }
+      }
+    } catch (e) {
+      console.warn('[graph-bridge:deep] disabled after error:', e?.message)
+    }
+  }
+
   let scoredChunks = candidates.map(row => {
     let emb = []
     try { 
@@ -7824,13 +8021,66 @@ CRITICAL RULES FOR FOLLOW-UP CHIPS:
   scoredChunks.sort((a, b) => b.vector_score - a.vector_score)
   scoredChunks.forEach((chunk, rank) => { chunk.vector_rank = rank; })
 
+  // ── GRAPH BRIDGE (flag-gated, additive, Phase 1) ──────────────────────────
+  // Reuses the standards_relationships table already created/seeded by ensureSchema.
+  // A standard explicitly named in the question is the seed node; its linked
+  // standards and clauses are the bridge targets (1 graph hop). Only chunks
+  // ALREADY in the candidate pool are re-ranked: no new chunks, no sources[]
+  // changes, no new LLM calls, no schema changes. Failures are non-fatal.
+  if (isGraphBridgeEnabled(c)) {
+    try {
+      const qUpper = String(contextualQuestion || question || '').toUpperCase()
+      const relRes = await c.env.DB.prepare(
+        `SELECT source_standard, source_clause, target_standard, target_clause, relationship_type
+         FROM standards_relationships`
+      ).all()
+      const seeds = (relRes?.results || []).filter(r => {
+        const s = String(r.source_standard || '').toUpperCase()
+        return s.length > 0 && qUpper.includes(s)
+      })
+      const bridgeTargets = new Set()
+      seeds.forEach(r => {
+        const t = String(r.target_standard || '').toUpperCase()
+        if (!t) return
+        bridgeTargets.add(t)
+        const clause = String(r.target_clause || '')
+        if (clause && !/full scope|general/i.test(clause)) {
+          bridgeTargets.add(`${t}::${clause.toUpperCase()}`)
+        }
+      })
+      const bridgeList = [...bridgeTargets]
+      if (bridgeList.length > 0) {
+        scoredChunks.forEach(chunk => {
+          const std = String(chunk.standard_code || '').toUpperCase()
+          const clause = String(chunk.clause || '').toUpperCase()
+          chunk.graph_bridge_hit = bridgeTargets.has(std) ||
+            bridgeTargets.has(`${std}::${clause}`) ||
+            bridgeList.some(t => !t.includes('::') && std.includes(t))
+        })
+        graphBridgeTrace = {
+          ...(graphBridgeTrace || {}),
+          mode: 'standards_relationships',
+          seeds: seeds.map(s => s.source_standard).filter((v, i, a) => a.indexOf(v) === i).slice(0, 5),
+          bridges: bridgeList.slice(0, 8),
+          rerank_only: true
+        }
+        console.log('[graph-bridge] seeds=', graphBridgeTrace.seeds,
+                    'targets=', graphBridgeTrace.bridges)
+      }
+    } catch (e) {
+      console.warn('[graph-bridge] disabled after error:', e?.message)
+    }
+  }
+
   // Reciprocal Rank Fusion (RRF)
   const k = 60;
   scoredChunks.forEach(chunk => {
     const vScore = 1 / (k + chunk.vector_rank + 1);
     const bRank = bm25Scores[chunk.id] !== undefined ? bm25Scores[chunk.id] : 1000;
     const bScore = 1 / (k + bRank + 1);
-    chunk.rrf_score = vScore + bScore;
+    // Graph bridge contributes a third rank signal at fixed rank 3 (additive, flag-gated).
+    const gScore = (chunk.graph_bridge_hit || chunk.graph_node_hit) ? 1 / (k + 3 + 1) : 0;
+    chunk.rrf_score = vScore + bScore + gScore;
   })
 
   // ColBERT-Style Sub-Token Late Interaction Scoring + Rosetta Pillar Prioritization
@@ -8493,7 +8743,7 @@ The user skipped detailed triage and requested a broad short answer. Strictly ad
     { role: "user", content: question }
   ]
   
-  return { messages, sources, today, deterministicTriageMcqs, isEntityClear: isClear, tableHits, retrievalMs, tableMs, formulaEvaluation, calcRes }
+  return { messages, sources, today, deterministicTriageMcqs, isEntityClear: isClear, tableHits, retrievalMs, tableMs, formulaEvaluation, calcRes, graphBridgeTrace }
 }
 
 app.post('/api/ask', async (c) => {
@@ -8601,7 +8851,14 @@ app.post('/api/ask', async (c) => {
       if (cached && cached.answer) {
         let cachedSources = [];
         try { cachedSources = JSON.parse(cached.sources_json || '[]'); } catch(e){}
-        const cachedCleanAnswer = (cached.answer || '').replace(/<!--MCQ:\s*(\[[\s\S]*?\])\s*-->/gi, '').replace(/<!--FOLLOWUPS:\s*(\[[\s\S]*?\])\s*-->/gi, '').trim();
+        const isStaleOrLowQualityCache = cachedSources.length === 0 || (cached.grounding_score !== null && cached.grounding_score < 70) || /\*\*AUDIT VERDICT:\*\*/i.test(cached.answer);
+        if (isStaleOrLowQualityCache) {
+          c.executionCtx?.waitUntil(
+            c.env.DB.prepare(`DELETE FROM query_semantic_cache WHERE query_hash = ?`).bind(queryHash).run().catch(() => {})
+          );
+        } else {
+        const sanitizedCached = sanitizeResponsePresentation(cached.answer.replace(/<!--MCQ:\s*(\[[\s\S]*?\])\s*-->/gi, ''), question);
+        const cachedCleanAnswer = sanitizedCached.answer;
         const cachedTriageMcqs = isEntityClearQuery(question, [], [], [], triage_action) ? [] : (getDeterministicTriageMcqs(question, [], [], [], triage_ctx, triage_action) || []);
         
         let cachedGrounding = null;
@@ -8679,7 +8936,7 @@ app.post('/api/ask', async (c) => {
             cached: true,
             mode,
             answer_depth: effectiveAnswerDepth,
-            suggested_questions: [],
+            suggested_questions: sanitizedCached.followups || [],
             mcq_questions: cachedTriageMcqs,
             can_continue: false,
             grounding: cachedGrounding,
@@ -8694,6 +8951,7 @@ app.post('/api/ask', async (c) => {
               verbatim_evidence_quote: cachedGrounding.verbatim_evidence_quote
             }
           });
+        }
         }
       }
     } catch(ce) {
@@ -9108,7 +9366,8 @@ Strictly regenerate the answer to eliminate all contradictions. Every requiremen
                   passes: loopPasses,
                   draft_model: draftRes.model,
                   critic_model: criticModelUsed,
-                  verified_status: loopPasses > 1 ? 'LEVEL_III_CRITIQUE_REFINED' : 'INITIAL_PASS_VERIFIED'
+                  verified_status: loopPasses > 1 ? 'LEVEL_III_CRITIQUE_REFINED' : 'INITIAL_PASS_VERIFIED',
+                  graph_trace: contextData.graphBridgeTrace || undefined
                 }
               })}\n\n`))
               
@@ -9170,12 +9429,9 @@ Strictly regenerate the answer to eliminate all contradictions. Every requiremen
                 }
                 streamedFullText = streamedFullText.replace(streamMcqMatch[0], '').trim()
               }
-              const streamFollowupMatch = streamedFullText.match(/<!--FOLLOWUPS:\s*(\[[\s\S]*?\])\s*-->/i)
-              if (streamFollowupMatch) {
-                streamedFullText = streamedFullText.replace(streamFollowupMatch[0], '').trim()
-              }
-              
-              const defaultFollowups = [
+              const streamSanitized = sanitizeResponsePresentation(streamedFullText, question);
+              streamedFullText = streamSanitized.answer;
+              const defaultFollowups = streamSanitized.followups.length >= 2 ? streamSanitized.followups : [
                 "What specific NDT procedure can verify this indication depth?",
                 "What is the approved repair procedure if this is rejected?",
                 "What are the welder and inspector qualification prerequisites?",
@@ -9287,7 +9543,8 @@ Strictly regenerate the answer to eliminate all contradictions. Every requiremen
                   verified_status: loopPasses > 1 ? 'LEVEL_III_CRITIQUE_REFINED' : 'INITIAL_PASS_VERIFIED',
                   grounding_score: streamGroundingResult.score_pct,
                   evidence_badge: streamGroundingResult.badge,
-                  verbatim_evidence_quote: streamGroundingResult.verbatim_evidence_quote
+                  verbatim_evidence_quote: streamGroundingResult.verbatim_evidence_quote,
+                  graph_trace: contextData.graphBridgeTrace || undefined
                 }
               })}\n\n`));
               await writer.write(encoder.encode('data: [DONE]\n\n'));
@@ -9348,21 +9605,12 @@ Strictly regenerate the answer to eliminate all contradictions. Every requiremen
       answer = answer.replace(mcqMatch[0], '').trim()
     }
 
-    // 2. Extract follow-up question chips (Multi-line safe)
-    let suggestedQuestions = []
-    const followupMatch = answer.match(/<!--FOLLOWUPS:\s*(\[[\s\S]*?\])\s*-->/i)
-    if (followupMatch) {
-      try {
-        suggestedQuestions = JSON.parse(followupMatch[1])
-      } catch(e){}
-      answer = answer.replace(followupMatch[0], '').trim()
-    }
-
-    // 3. Remove any remaining HTML comments and collapse repetitive token loops
-    answer = collapseRepetitiveLoops(answer.replace(/<!--[\s\S]*?-->/g, '').trim())
+    // 2. Extract follow-up question chips & strip leaked internal scaffolding/loops
+    const sanitizedPres = sanitizeResponsePresentation(answer, question);
+    answer = sanitizedPres.answer;
+    let suggestedQuestions = sanitizedPres.followups;
 
     // 4. Strip any dead question lists from the body of the response so they don't pollute the body
-    // Safe question cleanup without greedy end-of-text truncation
     answer = answer.replace(/###\s*❓?\s*(?:Clarifying|Follow-up|Suggested|Potential)\s*Questions[\s\S]*?(?=\n###|\n##|\n#[^#]|\n\*\*[A-Z]|\n[0-9]+\.\s+[A-Z]|$)/gi, '').trim()
 
     // Extract MCQ questions ONLY if model explicitly flagged an equal-probability conflict
@@ -9504,7 +9752,8 @@ Strictly regenerate the answer to eliminate all contradictions. Every requiremen
         verified_status: loopPasses > 1 ? 'LEVEL_III_CRITIQUE_REFINED' : 'INITIAL_PASS_VERIFIED',
         grounding_score: groundingResult.score_pct,
         evidence_badge: groundingResult.badge,
-        verbatim_evidence_quote: groundingResult.verbatim_evidence_quote
+        verbatim_evidence_quote: groundingResult.verbatim_evidence_quote,
+        graph_trace: contextData.graphBridgeTrace || undefined
       }
     })
   } catch (e) {

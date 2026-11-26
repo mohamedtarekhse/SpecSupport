@@ -1,0 +1,70 @@
+name: Deploy Worker + Pages
+
+on:
+  push:
+    branches: [final]
+  workflow_dispatch:
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install worker dependencies
+        run: npm ci --prefix worker
+
+      - name: Syntax check worker
+        run: node --check worker/src/index.js
+
+      # NOTE: scripts/ci_cd_loop3_deploy.js is Windows-specific (npx.cmd) and
+      # calls live D1. Port it to cross-platform before using it as a CI gate.
+
+  deploy-worker:
+    name: Deploy Cloudflare Worker
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy
+
+  deploy-pages:
+    name: Deploy Cloudflare Pages (static UI)
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage static assets only
+        run: |
+          mkdir -p dist
+          for f in index.html sw.js service-worker.js manifest.json icon-192.png icon-512.png refiner.html; do
+            if [ -f "$f" ]; then cp "$f" dist/; fi
+          done
+          echo "Staged files:"
+          ls -la dist
+
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=${{ secrets.CLOUDFLARE_PAGES_PROJECT }} --branch=main
