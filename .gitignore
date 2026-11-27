@@ -26,3 +26,6 @@ test/
 backups/
 standards/
 .backups/
+
+# Local D1 clone / ingestion working state (never commit)
+.d1/

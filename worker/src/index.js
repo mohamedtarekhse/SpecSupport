@@ -62,13 +62,12 @@ app.use('/api/admin/*', async (c, next) => {
 const CACHE_SCHEMA_VERSION = '9';
 
 function getCorpusTables(c) {
-  const param = c.req.query('corpus');
-  const isV1 = param === 'v1';
+  // v1 corpus tables were retired; every path uses the live v2 tables.
   return {
-    isV2: !isV1,
-    chunksTable: isV1 ? 'standards_chunks_v1_prev' : 'standards_chunks',
-    tablesTable: isV1 ? 'standards_tables_v1_prev' : 'standards_tables',
-    envelopesTable: isV1 ? 'code_safety_envelopes_v1_prev' : 'code_safety_envelopes'
+    isV2: true,
+    chunksTable: 'standards_chunks',
+    tablesTable: 'standards_tables',
+    envelopesTable: 'code_safety_envelopes'
   };
 }
 
