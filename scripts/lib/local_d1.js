@@ -181,10 +181,24 @@ function buildPatch(baseDb, localDb, tables = TRACKED_TABLES) {
     const upsert = (row) =>
       `INSERT OR REPLACE INTO ${quoteIdent(d.table)} (${cols}) VALUES (${d.columns.map(c => sqlLit(row[c])).join(', ')});`
 
-    for (const row of d.inserts) { lines.push(upsert(row)); statements++ }
-    for (const row of d.updates) { lines.push(upsert(row)); statements++ }
-
     const pkCols = columns(baseDb, d.table).filter(c => c.pk > 0).sort((a, b) => a.pk - b.pk).map(c => c.name)
+
+    for (const row of d.inserts) { lines.push(upsert(row)); statements++ }
+    // UPDATE rather than REPLACE for changed rows: REPLACE deletes the row, and
+    // chunks.chunk_id is referenced by chunk_nodes_mapping ON DELETE CASCADE,
+    // so a REPLACE would silently wipe every graph mapping.
+    if (pkCols.length && pkCols.length < d.columns.length) {
+      const setCols = d.columns.filter(c => !pkCols.includes(c))
+      for (const row of d.updates) {
+        const set = setCols.map(c => `${quoteIdent(c)} = ${sqlLit(row[c])}`).join(', ')
+        const where = pkCols.map(c => `${quoteIdent(c)} = ${sqlLit(row[c])}`).join(' AND ')
+        lines.push(`UPDATE ${quoteIdent(d.table)} SET ${set} WHERE ${where};`)
+        statements++
+      }
+    } else {
+      for (const row of d.updates) { lines.push(upsert(row)); statements++ }
+    }
+
     if (pkCols.length) {
       for (const key of d.deletes) {
         const vals = JSON.parse(key)

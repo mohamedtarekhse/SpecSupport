@@ -200,6 +200,22 @@ function validateIngestChunk(chunk) {
     return { valid: false, reason: 'encoding_corruption', content, clause, section };
   }
 
+  // Rule b2: content is verbatim standard text only. Agentic summaries,
+  // metadata headers and table-conversion scaffolding must never reach content.
+  const SUMMARY_OPENERS = /^this (?:clause|table|annex|section|normative annex) (?:establishes|defines|specifies|governs|provides|sets)\b/i;
+  if (/^\[(?:DOCUMENT|SECTION|CLAUSE|EQUIPMENT|NORMATIVE LEVEL)\]:/im.test(content)) {
+    return { valid: false, reason: 'metadata_header_in_content', content, clause, section };
+  }
+  if (/^\[[^\]]{10,}\]\s*This (?:clause|table|annex|section)\b/im.test(content) || SUMMARY_OPENERS.test(content.trim())) {
+    return { valid: false, reason: 'synthetic_summary_in_content', content, clause, section };
+  }
+  if (/^(?:Extracted Linear Rules|Matrix Specification|Markdown Matrix):/im.test(content)) {
+    return { valid: false, reason: 'transform_scaffolding_in_content', content, clause, section };
+  }
+  if (content.trim().length < 120) {
+    return { valid: false, reason: 'too_short', content, clause, section };
+  }
+
   // Rule c: section_title present OR clause parseable -> 'missing_locator'
   const hasValidClause = clause.length > 0 && VALID_CLAUSE_REGEX.test(clause);
   const hasValidSection = section.length > 0 && section.toLowerCase() !== 'general' && section.toLowerCase() !== 'clause';
@@ -4574,13 +4590,14 @@ app.post('/api/admin/ingest', async (c) => {
     let effectiveScope = scope
     let effectiveIsTemp = is_temporary
 
-    // Generate 768-d embedding
-    let embedding = '[]'
+    // Generate 768-d embedding. NULL is a real "not embedded" value;
+    // an empty array string ('[]') is garbage and must never be stored.
+    let embedding = null
     try {
       if (c.env.AI) {
         const aiResp = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [`${standard_code} ${clause || ''}: ${content}`] })
         const vec = aiResp.data?.[0] ?? aiResp?.[0] ?? []
-        embedding = JSON.stringify(vec)
+        if (Array.isArray(vec) && vec.length > 0) embedding = JSON.stringify(vec)
       }
     } catch(e) {}
 
@@ -4689,7 +4706,9 @@ app.post('/api/admin/ingest-batch', async (c) => {
     let embeddings = []
     try {
       if (c.env.AI) {
-        const textsToEmbed = chunks.map(ch => `${standard_code} ${ch.clause || ''}: ${ch.content}`.substring(0, 1000))
+        // Use validChunks only: indexing vectors by the original array would
+        // attach quarantined chunks' vectors to the wrong surviving rows.
+        const textsToEmbed = validChunks.map(ch => `${standard_code} ${ch.clause || ''}: ${ch.content}`.substring(0, 1000))
         for (let i = 0; i < textsToEmbed.length; i += 20) {
           const slice = textsToEmbed.slice(i, i + 20)
           const aiResp = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: slice })
@@ -4703,7 +4722,8 @@ app.post('/api/admin/ingest-batch', async (c) => {
 
     // Prepare batch statements for D1 with Rosetta Genome Columns
     const stmts = validChunks.map((ch, idx) => {
-      const emb = embeddings[idx] || '[]'
+      // Missing vector => NULL, never '[]' (which poisons cosine scoring).
+      const emb = embeddings[idx] || null
       const cls = classifyChunkWorker({
         standard_code,
         section: ch.section || 'General',

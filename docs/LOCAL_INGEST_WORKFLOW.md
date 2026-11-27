@@ -68,6 +68,34 @@ embeddings NULL: 356   qa_docs separated: 300
 FTS rows: 356
 ```
 
+## Verbatim-content guard (no garbage into D1)
+
+`scripts/lib/content_sanitizer.js` is now used by every SQL generator that can
+write `standards_chunks.content`:
+
+| Script | Change |
+|---|---|
+| `sync_v2_to_live_api53.js` | Uses sanitized `context_prepended_text`; 8 table chunks with `Extracted Linear Rules:` scaffolding are rejected; summary/synthetic data goes to `qa_docs`. |
+| `generate_v2_sql.js` | Same sanitizer; rejects the 8 scaffolding chunks. |
+| `generate_onshore_rig_sql.js` | Sanitizes both graph and live SQL; all 19 chunks pass. `DELETE FROM standards_chunks` is only emitted with `--allow-delete`. |
+| `build_api53_agentic_corpus.js`, `generate_api53_agentic_corpus.js` | Stop prepending `context_summary` and rule scaffolding to `context_prepended_text`; those stay in their own fields. |
+| `sanitize_local_content.js` | Cleans already-ingested rows in `.d1/local.db` (headers anywhere in the text, `[OVERLAP]` markers, breadcrumbs, summaries, table scaffolding) and rebuilds FTS. |
+| `worker/src/index.js` | `validateIngestChunk` rejects `metadata_header_in_content`, `synthetic_summary_in_content`, `transform_scaffolding_in_content` and short chunks. Batch embeddings now use `validChunks` (not the original array) and missing vectors are `NULL`, never `'[]'`. |
+
+`scripts/check_ingestion_garbage.js [--live]` is the hard gate: it fails on summary
+text, metadata headers or scaffolding in generated SQL and (with `--live`) in D1.
+It currently reports **PASS**.
+
+Two additional safety fixes:
+- `buildPatch` uses `UPDATE` instead of `INSERT OR REPLACE` for changed rows.
+  `REPLACE` deletes the row, which would cascade-delete every
+  `chunk_nodes_mapping` row through the FK on `chunks.chunk_id`.
+- The regenerated graph SQL deletes only legacy string chunk IDs and uses
+  `INSERT OR IGNORE`, so it is safe to re-apply.
+
+All 356 live chunks were sanitized and re-applied. The live check shows
+240/240 mappings joined, FTS rows 356, and no garbage patterns.
+
 ## Caveat
 
 `embedding` is NULL for all 356 chunks, so vector cosine search still contributes
