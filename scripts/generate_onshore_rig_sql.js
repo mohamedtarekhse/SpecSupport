@@ -32,8 +32,9 @@ let graphSql = `-- GraphRAG Ingestion for API RP 9B, API RP 8B, API RP 7G-1, API
 `
 
 for (const c of enriched.chunks) {
-  const verbatim = clean(c)
-  if (!verbatim) continue
+  // Graph-side chunks keep the enriched context (breadcrumb + summary + rules).
+  // Only standards_chunks.content is held to the verbatim contract.
+  const enrichedContext = c.context_prepended_text || c.raw_text || ''
   const equip = c.equipment_type || 'General'
   const norm = c.normative_level || 'Mandatory'
   const synJson = JSON.stringify(c.synthetic_questions || [])
@@ -43,7 +44,7 @@ for (const c of enriched.chunks) {
     equipment_type, normative_level, has_exceptions, synthetic_questions_json
   ) VALUES (
     ${sanitizer.sqlLit(c.chunk_id)}, ${sanitizer.sqlLit(c.document_id)},
-    ${sanitizer.sqlLit(c.section || '')}, ${sanitizer.sqlLit(verbatim)},
+    ${sanitizer.sqlLit(c.section || '')}, ${sanitizer.sqlLit(enrichedContext)},
     ${sanitizer.sqlLit(equip)}, ${sanitizer.sqlLit(norm)}, ${c.has_exceptions || 0},
     ${sanitizer.sqlLit(synJson)}
   );\n`

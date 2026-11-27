@@ -70,7 +70,19 @@ FTS rows: 356
 
 ## Verbatim-content guard (no garbage into D1)
 
-`scripts/lib/content_sanitizer.js` is now used by every SQL generator that can
+### Two different text contracts
+
+| Field | Contract |
+|---|---|
+| `standards_chunks.content` (live retrieval) | **Verbatim standard text + provenance footer only.** No summaries, breadcrumbs or derived rules. |
+| `chunks.context_prepended_text` (GraphRAG side) | **Enriched context by design**: breadcrumb + LLM summary + extracted linear rules + verbatim body + provenance footer. This is added at the source in `build_api53_agentic_corpus.js` / `generate_api53_agentic_corpus.js` and preserved in `generate_onshore_rig_sql.js`. |
+
+`sanitize_local_content.js` therefore cleans only `standards_chunks.content`;
+it never strips `chunks.context_prepended_text`.
+`scripts/restore_graph_context.js` restores enriched context into the graph table
+from the agentic source JSONs and the local workbench (383/422 source chunks matched).
+
+`scripts/lib/content_sanitizer.js` is used by every SQL generator that can
 write `standards_chunks.content`:
 
 | Script | Change |
@@ -79,7 +91,8 @@ write `standards_chunks.content`:
 | `generate_v2_sql.js` | Same sanitizer; rejects the 8 scaffolding chunks. |
 | `generate_onshore_rig_sql.js` | Sanitizes both graph and live SQL; all 19 chunks pass. `DELETE FROM standards_chunks` is only emitted with `--allow-delete`. |
 | `build_api53_agentic_corpus.js`, `generate_api53_agentic_corpus.js` | Stop prepending `context_summary` and rule scaffolding to `context_prepended_text`; those stay in their own fields. |
-| `sanitize_local_content.js` | Cleans already-ingested rows in `.d1/local.db` (headers anywhere in the text, `[OVERLAP]` markers, breadcrumbs, summaries, table scaffolding) and rebuilds FTS. |
+| `sanitize_local_content.js` | Cleans already-ingested `standards_chunks.content` in `.d1/local.db`; graph `chunks.context_prepended_text` is left enriched. Rebuilds FTS. |
+| `restore_graph_context.js` | Re-populates graph-side enriched context from source JSON / workbench after an over-aggressive cleanup. |
 | `worker/src/index.js` | `validateIngestChunk` rejects `metadata_header_in_content`, `synthetic_summary_in_content`, `transform_scaffolding_in_content` and short chunks. Batch embeddings now use `validChunks` (not the original array) and missing vectors are `NULL`, never `'[]'`. |
 
 `scripts/check_ingestion_garbage.js [--live]` is the hard gate: it fails on summary

@@ -43,23 +43,15 @@ function main() {
     }
   }
 
-  const gRows = db.prepare('SELECT chunk_id, context_prepended_text FROM chunks').all()
-  let fixedGraph = 0
-  const updGraph = db.prepare('UPDATE chunks SET context_prepended_text = ? WHERE chunk_id = ?')
-  for (const r of gRows) {
-    const { verbatim } = s.separate(r.context_prepended_text)
-    if (s.problems(verbatim).length || verbatim === r.context_prepended_text) continue
-    fixedGraph++
-    if (!dry) updGraph.run(verbatim, r.chunk_id)
-  }
-
-  // Rebuild FTS after text changes.
-  if (!dry && (fixedChunks || fixedGraph)) {
+  // chunks.context_prepended_text is the GRAPH-side enriched context. It is
+  // deliberately left alone: summaries and rules belong there at the source.
+  // Rebuild FTS after standards_chunks text changes.
+  if (!dry && fixedChunks) {
     db.exec("INSERT INTO standards_fts(standards_fts) VALUES('rebuild');")
   }
 
   console.log(`${dry ? 'DRY RUN: ' : ''}standards_chunks cleaned: ${fixedChunks}`)
-  console.log(`${dry ? 'DRY RUN: ' : ''}graph chunks cleaned: ${fixedGraph}`)
+  console.log('graph chunks: untouched (enriched context is preserved by design)')
   if (stillBad.length) {
     console.log(`Still failing contract: ${stillBad.length}`)
     for (const r of stillBad.slice(0, 10)) console.log(`  ${r.id}: ${r.reason}`)

@@ -31,7 +31,7 @@ function main() {
     const graphStatements = fs.readFileSync(graphSqlFile, 'utf8').split(/\r?\n/)
       .filter(l => l.trim() && !l.startsWith('--') && !/^(BEGIN|COMMIT)/i.test(l.trim()))
       .join('\n')
-    graphRows = (graphStatements.match(/INSERT INTO chunk_nodes_mapping/g) || []).length
+    graphRows = (graphStatements.match(/INSERT(?: OR IGNORE)? INTO chunk_nodes_mapping/g) || []).length
     const marker = '-- No BEGIN/COMMIT: D1 rejects explicit SQL transactions.\n'
     sql = rawSql.replace(marker, marker + graphStatements + '\n')
   }

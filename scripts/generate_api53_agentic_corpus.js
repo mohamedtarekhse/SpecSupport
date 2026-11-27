@@ -26,8 +26,9 @@ function addChunk({
   const chunk_id = `API_53_${clause_id.replace(/[\s\.\/]+/g, '_')}`;
   const breadcrumb = `[API 53 5th Ed. (2018) | ${section} | Clause ${clause_id}]`;
   const footer = `\n--- Source: API 53 5th Ed. (2018) | Clause ${clause_id} | ${section} | Page Provenance Normative`;
-  // Verbatim text only in content; the LLM summary lives in its own field.
-  const context_prepended_text = `${breadcrumb} ${raw_text.trim()}${footer}`;
+  // Graph-side enriched context: summary + verbatim text + provenance.
+  // Live retrieval reads standards_chunks.content, which is sanitized separately.
+  const context_prepended_text = `${breadcrumb} ${context_summary} ${raw_text.trim()}${footer}`;
 
   chunks.push({
     chunk_id,
@@ -71,8 +72,9 @@ function addTableChunk({
   const chunk_id = `API_53_${table_id.replace(/[\s\.\/]+/g, '_')}`;
   const breadcrumb = `[API 53 5th Ed. (2018) | ${section} | ${table_id}: ${table_title}]`;
   const footer = `\n--- Source: API 53 5th Ed. (2018) | ${table_id} | ${section} | Page Provenance Normative Table`;
-  // Keep the standard's table verbatim; derived rules stay in extracted_rules.
-  const context_prepended_text = `${breadcrumb} ${markdown_table.trim()}${footer}`;
+  // Graph-side enriched context includes the derived linear rules and matrix.
+  const rulesText = extracted_rules.map(r => `• ${r}`).join('\n');
+  const context_prepended_text = `${breadcrumb} This table establishes mandatory criteria and limits for ${table_title}.\n\nExtracted Linear Rules:\n${rulesText}\n\nMatrix Specification:\n${markdown_table.trim()}${footer}`;
 
   chunks.push({
     chunk_id,

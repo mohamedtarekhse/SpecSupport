@@ -49,6 +49,11 @@ function buildLiveIndex(liveChunks) {
 }
 
 function resolveChunkId(graphId, index) {
+  // Already a live integer rowid — keep it (idempotent re-runs).
+  if (/^\d+$/.test(String(graphId)) &&
+      Object.values(index).some(list => list.some(c => String(c.id) === String(graphId)))) {
+    return { id: Number(graphId) }
+  }
   if (MANUAL_CHUNK_MAP[graphId]) {
     const m = MANUAL_CHUNK_MAP[graphId]
     return index[norm(m.standard)]?.find(c => norm(c.clause) === norm(m.clause)) || null
@@ -118,7 +123,8 @@ function main() {
     '-- Nodes and edges are unchanged. No embeddings are created.',
     '',
     'BEGIN TRANSACTION;',
-    'DELETE FROM chunk_nodes_mapping;'
+    '-- Only remove legacy string chunk IDs; live integer mappings are preserved.',
+    "DELETE FROM chunk_nodes_mapping WHERE chunk_id NOT GLOB '[0-9]*';"
   ]
 
   // chunk_nodes_mapping has a FK to chunks.chunk_id, so relocate the graph-side
@@ -139,7 +145,7 @@ function main() {
   }
 
   for (const r of remapped) {
-    lines.push(`INSERT INTO chunk_nodes_mapping (chunk_id, node_id) VALUES ${r}`)
+    lines.push(`INSERT OR IGNORE INTO chunk_nodes_mapping (chunk_id, node_id) VALUES ${r}`)
   }
   lines.push('COMMIT;')
 
@@ -149,9 +155,13 @@ function main() {
   console.log(`${remapped.length} mapping rows remapped to live IDs.`)
 }
 
-try {
-  main()
-} catch (e) {
-  console.error('REGENERATE FAILED:', e.message)
-  process.exitCode = 1
+module.exports = { buildLiveIndex, resolveChunkId, parseGraphChunkId, norm }
+
+if (require.main === module) {
+  try {
+    main()
+  } catch (e) {
+    console.error('REGENERATE FAILED:', e.message)
+    process.exitCode = 1
+  }
 }
