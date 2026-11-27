@@ -259,6 +259,45 @@ async function quarantineChunk(db, chunk, rejectReason) {
   return id;
 }
 
+// --- Ingestion integrity helpers -----------------------------------------
+// @cf/baai/bge-small-en-v1.5 emits 384-d vectors. Never store a different
+// length: cosineSimilarity() truncates to the shorter vector, which silently
+// corrupts ranking when old 768-d and new 384-d vectors are mixed.
+const EXPECTED_EMBED_DIM = 384;
+
+function vectorToJson(vec) {
+  return (Array.isArray(vec) && vec.length === EXPECTED_EMBED_DIM &&
+          vec.every(n => typeof n === 'number' && Number.isFinite(n)))
+    ? JSON.stringify(vec)
+    : null;
+}
+
+// standards_fts is an external-content FTS5 table with NO triggers. Every
+// standards_chunks insert must add its own FTS row or the chunk is invisible
+// to bm25() ranking in the retrieval path.
+async function indexChunkInFts(db, row) {
+  try {
+    await db.prepare(
+      `INSERT OR REPLACE INTO standards_fts (rowid, standard_code, standard_name, clause, content)
+       VALUES (?, ?, ?, ?, ?)`
+    ).bind(row.id, row.standard_code || '', row.standard_name || '', row.clause || '', row.content || '').run()
+  } catch (e) {
+    console.error('FTS index failed for chunk', row.id, e?.message)
+  }
+}
+
+async function findDuplicateChunk(db, standard_code, clause, content) {
+  try {
+    const hit = await db.prepare(
+      `SELECT id FROM standards_chunks
+       WHERE standard_code = ? AND clause = ? AND content = ? LIMIT 1`
+    ).bind(standard_code, clause || '', content).first()
+    return hit?.id || null
+  } catch (e) {
+    return null
+  }
+}
+
 // =========================================================================
 // 🎯 CITATION-ENFORCED PROTOCOL & POST-PROCESSOR (ITEM 2)
 // =========================================================================
@@ -2194,19 +2233,27 @@ app.post('/api/admin/chunks', async (c) => {
       });
     }
 
+    const cleanContent = validation.content
+    const duplicateId = await findDuplicateChunk(c.env.DB, standard_code, clause, cleanContent)
+    if (duplicateId) return c.json({ success: true, duplicate: true, existing_id: duplicateId })
+
     let embJson = null
     if (c.env.AI) {
       try {
-        const textToEmbed = `${standard_code} ${clause || ''}: ${content}`.substring(0, 1000)
+        const textToEmbed = `${standard_code} ${clause || ''}: ${cleanContent}`.substring(0, 1000)
         const embRes = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [textToEmbed] })
-        embJson = JSON.stringify(embRes.data?.[0] || embRes?.[0] || [])
+        embJson = vectorToJson(embRes.data?.[0] ?? embRes?.[0] ?? [])
       } catch(e){}
     }
 
     const res = await c.env.DB.prepare(`
       INSERT INTO standards_chunks (standard_code, standard_name, section, clause, content, embedding, scope, organization, is_excluded)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-    `).bind(standard_code, standard_name || standard_code, section || '', clause || '', content, embJson, scope, organization).run()
+    `).bind(standard_code, standard_name || standard_code, section || '', clause || 'General', cleanContent, embJson, scope, organization).run()
+
+    await indexChunkInFts(c.env.DB, {
+      id: res?.meta?.last_row_id, standard_code, standard_name, clause: clause || 'General', content: cleanContent
+    })
 
     return c.json({ success: true, id: res.meta?.last_row_id })
   } catch(e) {
@@ -2226,8 +2273,7 @@ app.put('/api/admin/chunks/:id', async (c) => {
       try {
         const textToEmbed = `${standard_code || ''} ${clause || ''}: ${content}`.substring(0, 1000)
         const embRes = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [textToEmbed] })
-        const vec = embRes.data?.[0] || embRes?.[0]
-        if (Array.isArray(vec)) newEmb = JSON.stringify(vec)
+        newEmb = vectorToJson(embRes.data?.[0] ?? embRes?.[0] ?? [])
       } catch(e){}
     }
 
@@ -2254,6 +2300,12 @@ app.put('/api/admin/chunks/:id', async (c) => {
       id
     ).run()
 
+    // Keep the external-content FTS index in sync with edited text.
+    const updated = await c.env.DB.prepare(
+      `SELECT id, standard_code, standard_name, clause, content FROM standards_chunks WHERE id = ?`
+    ).bind(id).first()
+    if (updated) await indexChunkInFts(c.env.DB, updated)
+
     return c.json({ success: true, re_embedded: Boolean(newEmb) })
   } catch(e) {
     return c.json({ error: e.message }, 500)
@@ -2264,8 +2316,9 @@ app.put('/api/admin/chunks/:id', async (c) => {
 app.post('/api/admin/backfill-embeddings', async (c) => {
   if (!isStudioAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401)
   try {
-    const isV2 = c.req.query('corpus') === 'v2' || c.env.CORPUS_VERSION === 'v2' || c.env.CORPUS_VERSION === 'live-v2';
-    const targetTable = isV2 ? 'standards_chunks_v2' : 'standards_chunks';
+    // v1 is retired and standards_chunks_v2 is a stale staging table; retrieval
+    // only reads standards_chunks, so backfill must target that table.
+    const targetTable = 'standards_chunks';
     const limit = Math.min(parseInt(c.req.query('limit') || '20'), 50)
     const { results } = await c.env.DB.prepare(
       `SELECT id, standard_code, clause, content FROM ${targetTable} WHERE embedding IS NULL LIMIT ?`
@@ -2294,10 +2347,10 @@ app.post('/api/admin/backfill-embeddings', async (c) => {
 
     const stmts = []
     for (let i = 0; i < results.length; i++) {
-      const emb = embeddings[i]
-      if (Array.isArray(emb) && emb.length > 0) {
+      const emb = vectorToJson(embeddings[i])
+      if (emb) {
         stmts.push(
-          c.env.DB.prepare(`UPDATE ${targetTable} SET embedding = ? WHERE id = ?`).bind(JSON.stringify(emb), results[i].id)
+          c.env.DB.prepare(`UPDATE ${targetTable} SET embedding = ? WHERE id = ?`).bind(emb, results[i].id)
         )
       }
     }
@@ -3107,7 +3160,9 @@ app.post('/api/admin/ingest-url', async (c) => {
 
     for (let i = 0; i < chunksToInsert.length; i++) {
       const chunkText = chunksToInsert[i];
-      const clauseCandidate = `Clause ${i + 1}`;
+      // URL text has no real clause locator; 'General' is honest, while
+      // 'Clause N' fabricates a normative locator the standard never had.
+      const clauseCandidate = 'General';
       const sectionCandidate = docTitle.slice(0, 100);
       const val = validateIngestChunk({
         standard_code: stdCode,
@@ -3129,18 +3184,23 @@ app.post('/api/admin/ingest-url', async (c) => {
         continue;
       }
 
-      const cls = classifyChunkWorker(val.content, stdCode);
+      if (await findDuplicateChunk(c.env.DB, stdCode, clauseCandidate, val.content)) continue;
 
-      // Embed using BAAI
+      // Pass an object: passing a bare string made content undefined and
+      // classified every URL chunk as TOC_NOISE / is_excluded = 1.
+      const cls = classifyChunkWorker({
+        standard_code: stdCode, section: sectionCandidate,
+        clause: clauseCandidate, content: val.content
+      });
+
+      // Embed using BAAI (384-d only)
       let embedding = null;
       try {
         const embedRes = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [val.content] });
-        if (embedRes && embedRes.data && embedRes.data[0]) {
-          embedding = JSON.stringify(embedRes.data[0]);
-        }
+        embedding = vectorToJson(embedRes?.data?.[0] ?? embedRes?.[0] ?? []);
       } catch(e) {}
 
-      await c.env.DB.prepare(`
+      const urlInsertRes = await c.env.DB.prepare(`
         INSERT INTO standards_chunks (
           standard_code, standard_name, clause, section, content, organization, pillar_type,
           is_excluded, in_scope, out_of_scope, acceptance_limits, rejection_limits,
@@ -3164,6 +3224,11 @@ app.post('/api/admin/ingest-url', async (c) => {
         embedding
       ).run();
 
+      await indexChunkInFts(c.env.DB, {
+        id: urlInsertRes?.meta?.last_row_id,
+        standard_code: stdCode, standard_name: docTitle,
+        clause: clauseCandidate, content: val.content
+      });
       insertedCount++;
     }
 
@@ -4332,10 +4397,12 @@ app.post('/api/admin/review-queue/:id/approve', async (c) => {
       try {
         if (c.env.AI) {
           const aiResp = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [`${updated.standard_code} ${validation.clause}: ${validation.content}`] });
-          embJson = JSON.stringify(aiResp.data?.[0] ?? aiResp?.[0] ?? []);
+          embJson = vectorToJson(aiResp.data?.[0] ?? aiResp?.[0] ?? []);
         }
       } catch(e){}
     }
+    // A stored [] is not an embedding; normalize it to NULL.
+    if (!embJson || embJson === '[]') embJson = null;
 
     const insRes = await c.env.DB.prepare(`
       INSERT INTO standards_chunks (
@@ -4350,7 +4417,7 @@ app.post('/api/admin/review-queue/:id/approve', async (c) => {
       validation.section || 'General',
       validation.clause || '',
       validation.content,
-      embJson || '[]',
+      embJson,
       updated.scope || 'global',
       updated.organization || 'INTERNATIONAL',
       updated.session_id || null,
@@ -4366,6 +4433,12 @@ app.post('/api/admin/review-queue/:id/approve', async (c) => {
       updated.normative_refs || null,
       updated.qa_docs || null
     ).run();
+
+    await indexChunkInFts(c.env.DB, {
+      id: insRes?.meta?.last_row_id,
+      standard_code: updated.standard_code, standard_name: updated.standard_name,
+      clause: validation.clause, content: validation.content
+    });
 
     await c.env.DB.prepare(`DELETE FROM chunks_review WHERE id = ?`).bind(id).run();
     return c.json({ success: true, promoted_id: insRes.meta?.last_row_id });
@@ -4569,6 +4642,9 @@ app.post('/api/admin/ingest', async (c) => {
     const body = await c.req.json()
     const { standard_code, standard_name, section, clause, content, file_hash, scope = 'global', organization = 'INTERNATIONAL', session_id = null, is_temporary = false } = body
     if (!standard_code || !content) return c.json({ error: 'Missing standard_code or content' }, 400)
+    if (String(standard_code).length > 120 || String(content).length > 12000) {
+      return c.json({ error: 'Chunk exceeds size limits (standard_code <= 120, content <= 12000)' }, 400)
+    }
 
     // Write-time Ingest Data Contract & Quarantine Gate (ITEM 1)
     const validation = validateIngestChunk({ standard_code, standard_name, section, clause, content, scope, organization, session_id });
@@ -4590,14 +4666,20 @@ app.post('/api/admin/ingest', async (c) => {
     let effectiveScope = scope
     let effectiveIsTemp = is_temporary
 
-    // Generate 768-d embedding. NULL is a real "not embedded" value;
-    // an empty array string ('[]') is garbage and must never be stored.
+    // Store the NFKC-normalized content that was actually validated.
+    const cleanContent = validation.content
+    const duplicateId = await findDuplicateChunk(c.env.DB, standard_code, clause, cleanContent)
+    if (duplicateId) {
+      return c.json({ success: true, duplicate: true, existing_id: duplicateId, scope: effectiveScope })
+    }
+
+    // Generate 384-d embedding. NULL is a real "not embedded" value;
+    // an empty array string ('[]') or a wrong-dimension vector is garbage.
     let embedding = null
     try {
       if (c.env.AI) {
-        const aiResp = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [`${standard_code} ${clause || ''}: ${content}`] })
-        const vec = aiResp.data?.[0] ?? aiResp?.[0] ?? []
-        if (Array.isArray(vec) && vec.length > 0) embedding = JSON.stringify(vec)
+        const aiResp = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: [`${standard_code} ${clause || ''}: ${cleanContent}`] })
+        embedding = vectorToJson(aiResp.data?.[0] ?? aiResp?.[0] ?? [])
       }
     } catch(e) {}
 
@@ -4608,14 +4690,19 @@ app.post('/api/admin/ingest', async (c) => {
       expiresAt = d.toISOString()
     }
 
-    const obligationType = body.obligation_type || classifyChunk(content, clause, section)
-    const keyValues = body.key_values ? JSON.stringify(body.key_values) : JSON.stringify(extractKeyValues(content))
+    const obligationType = body.obligation_type || classifyChunk(cleanContent, clause, section)
+    const keyValues = body.key_values ? JSON.stringify(body.key_values) : JSON.stringify(extractKeyValues(cleanContent))
 
     // Insert chunk into database
-    await c.env.DB.prepare(
+    const insertRes = await c.env.DB.prepare(
       `INSERT INTO standards_chunks (standard_code, standard_name, section, clause, content, embedding, scope, organization, session_id, expires_at, obligation_type, key_values)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(standard_code, standard_name || standard_code, section || 'General', clause || 'Clause', content, embedding, effectiveScope, organization, session_id, expiresAt, obligationType, keyValues).run()
+    ).bind(standard_code, standard_name || standard_code, section || 'General', clause || 'General', cleanContent, embedding, effectiveScope, organization, session_id, expiresAt, obligationType, keyValues).run()
+
+    await indexChunkInFts(c.env.DB, {
+      id: insertRes?.meta?.last_row_id,
+      standard_code, standard_name, clause: clause || 'General', content: cleanContent
+    })
     
     // Register or increment in documents_catalog
     if (file_hash) {
@@ -4646,6 +4733,12 @@ app.post('/api/admin/ingest-batch', async (c) => {
     if (!standard_code || !Array.isArray(chunks) || chunks.length === 0) {
       return c.json({ error: 'Missing standard_code or chunks array' }, 400)
     }
+    if (chunks.length > 200) {
+      return c.json({ error: 'Batch too large: max 200 chunks per request' }, 400)
+    }
+    if (chunks.some(ch => !ch || typeof ch.content !== 'string' || ch.content.length > 12000)) {
+      return c.json({ error: 'Invalid chunk: content required and <= 12000 chars' }, 400)
+    }
 
     if (!isStudioAuthorized(c)) {
       return c.json({ error: 'Unauthorized' }, 401)
@@ -4664,6 +4757,18 @@ app.post('/api/admin/ingest-batch', async (c) => {
     // Write-time Ingest Data Contract & Quarantine Gate (ITEM 1)
     const validChunks = [];
     const quarantinedChunks = [];
+    const duplicates = [];
+    const seenKeys = new Set();
+    // One query for the whole batch instead of one query per chunk.
+    let existingKeys = new Set();
+    try {
+      const existing = await c.env.DB.prepare(
+        `SELECT clause, content FROM standards_chunks WHERE standard_code = ? LIMIT 5000`
+      ).bind(standard_code).all()
+      for (const row of (existing?.results || [])) {
+        existingKeys.add(`${row.clause || ''}\u0000${row.content || ''}`)
+      }
+    } catch(e) {}
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       const ch = chunks[cIdx];
       const val = validateIngestChunk({
@@ -4676,6 +4781,17 @@ app.post('/api/admin/ingest-batch', async (c) => {
         organization
       });
       if (val.valid) {
+        const key = `${standard_code}\u0000${val.clause}\u0000${val.content}`;
+        if (seenKeys.has(key)) {
+          duplicates.push({ index: cIdx, reason: 'duplicate_in_batch' });
+          continue;
+        }
+        seenKeys.add(key);
+        if (existingKeys.has(`${val.clause}\u0000${val.content}`)) {
+          duplicates.push({ index: cIdx, reason: 'duplicate_in_db' });
+          continue;
+        }
+        existingKeys.add(`${val.clause}\u0000${val.content}`);
         validChunks.push({ ...ch, content: val.content, clause: val.clause, section: val.section });
       } else {
         const qId = await quarantineChunk(c.env.DB, {
@@ -4698,7 +4814,8 @@ app.post('/api/admin/ingest-batch', async (c) => {
         inserted: 0,
         quarantined: quarantinedChunks.length,
         quarantined_chunks: quarantinedChunks,
-        message: 'All chunks failed write-time contract and were sent to chunks_review'
+        duplicates: duplicates.length,
+        message: 'No chunks inserted: all failed the write-time contract or were duplicates'
       });
     }
 
@@ -4712,10 +4829,12 @@ app.post('/api/admin/ingest-batch', async (c) => {
         for (let i = 0; i < textsToEmbed.length; i += 20) {
           const slice = textsToEmbed.slice(i, i + 20)
           const aiResp = await c.env.AI.run('@cf/baai/bge-small-en-v1.5', { text: slice })
-          const sliceVecs = aiResp.data ?? aiResp ?? []
-          if (Array.isArray(sliceVecs)) {
-            sliceVecs.forEach(v => embeddings.push(JSON.stringify(v)))
-          }
+          const sliceVecs = aiResp?.data ?? aiResp ?? []
+          // Preserve positional alignment: a partial/failed AI response must
+          // never attach one chunk's vector to a different chunk.
+          slice.forEach((_, j) => {
+            embeddings.push(Array.isArray(sliceVecs) ? vectorToJson(sliceVecs[j]) : null)
+          })
         }
       }
     } catch(e) {}
@@ -4727,7 +4846,7 @@ app.post('/api/admin/ingest-batch', async (c) => {
       const cls = classifyChunkWorker({
         standard_code,
         section: ch.section || 'General',
-        clause: ch.clause || `Clause ${idx + 1}`,
+        clause: ch.clause || 'General',
         content: ch.content
       })
       const effectivePillar = ch.pillar_type || cls.pillar_type || 'GENERAL'
@@ -4754,7 +4873,7 @@ app.post('/api/admin/ingest-batch', async (c) => {
         standard_code,
         standard_name || standard_code,
         ch.section || 'General',
-        ch.clause || `Clause ${idx + 1}`,
+        ch.clause || 'General',
         ch.content,
         emb,
         effectiveScope,
@@ -4774,26 +4893,46 @@ app.post('/api/admin/ingest-batch', async (c) => {
       )
     })
 
+    let inserted = 0
     if (stmts.length > 0) {
-      await c.env.DB.batch(stmts)
+      const insertResults = await c.env.DB.batch(stmts)
+      // No triggers exist on standards_fts: index every inserted row or the
+      // chunk will never appear in bm25() retrieval.
+      const ftsStmts = validChunks.map((ch, idx) => {
+        const rowId = insertResults?.[idx]?.meta?.last_row_id
+        if (!rowId) return null
+        return c.env.DB.prepare(
+          `INSERT OR REPLACE INTO standards_fts (rowid, standard_code, standard_name, clause, content)
+           VALUES (?, ?, ?, ?, ?)`
+        ).bind(rowId, standard_code, standard_name || standard_code, ch.clause || 'General', ch.content)
+      }).filter(Boolean)
+      if (ftsStmts.length > 0) await c.env.DB.batch(ftsStmts)
+      inserted = insertResults.length
     }
 
-    // Register or increment in documents_catalog
-    if (file_hash) {
+    // Register or increment in documents_catalog — count only rows actually inserted
+    if (file_hash && inserted > 0) {
       try {
         const existingDoc = await c.env.DB.prepare(`SELECT id, chunk_count FROM documents_catalog WHERE file_hash = ?`).bind(file_hash).first()
         if (existingDoc) {
-          await c.env.DB.prepare(`UPDATE documents_catalog SET chunk_count = chunk_count + ? WHERE file_hash = ?`).bind(chunks.length, file_hash).run()
+          await c.env.DB.prepare(`UPDATE documents_catalog SET chunk_count = chunk_count + ? WHERE file_hash = ?`).bind(inserted, file_hash).run()
         } else {
           await c.env.DB.prepare(`
             INSERT INTO documents_catalog (file_hash, standard_code, title, organization, scope, session_id, chunk_count, expires_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          `).bind(file_hash, standard_code, standard_name || standard_code, organization, effectiveScope, session_id, chunks.length, expiresAt).run()
+          `).bind(file_hash, standard_code, standard_name || standard_code, organization, effectiveScope, session_id, inserted, expiresAt).run()
         }
       } catch(e) {}
     }
 
-    return c.json({ success: true, count: chunks.length, scope: effectiveScope })
+    return c.json({
+      success: true,
+      count: inserted,
+      quarantined: quarantinedChunks.length,
+      duplicates: duplicates.length,
+      duplicate_details: duplicates,
+      scope: effectiveScope
+    })
   } catch (e) {
     return c.json({ error: e.message }, 500)
   }
